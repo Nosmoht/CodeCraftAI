@@ -1,0 +1,573 @@
+include:
+  - ./supabase/docker/docker-compose.yml
+
+volumes:
+  n8n_storage:
+  ollama_storage:
+  qdrant_storage:
+  open-webui:
+  flowise:
+  caddy-data:
+  caddy-config:
+  valkey-data:
+  langfuse_postgres_data:
+  langfuse_clickhouse_data:
+  langfuse_clickhouse_logs:
+  langfuse_minio_data:
+
+x-n8n: &service-n8n
+  image: n8nio/n8n:2.7.4
+  environment:
+    - DB_TYPE=postgresdb
+    - DB_POSTGRESDB_HOST=db
+    - DB_POSTGRESDB_USER=postgres
+    - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+    - DB_POSTGRESDB_DATABASE=postgres
+    - N8N_DIAGNOSTICS_ENABLED=false
+    - N8N_PERSONALIZATION_ENABLED=false
+    - N8N_ENCRYPTION_KEY
+    - N8N_USER_MANAGEMENT_JWT_SECRET
+    - WEBHOOK_URL=${N8N_HOSTNAME:+https://}${N8N_HOSTNAME:-http://localhost:5678}
+    # Uncomment to enable LocalFileTrigger and ExecuteCommand nodes (disabled by default in n8n v2+)
+    # - NODES_EXCLUDE=[]
+
+x-ollama: &service-ollama
+  image: ollama/ollama:0.15.6
+  container_name: ollama
+  restart: unless-stopped
+  expose:
+    - 11434/tcp
+  environment:
+    - OLLAMA_CONTEXT_LENGTH=8192
+    - OLLAMA_FLASH_ATTENTION=1
+    - OLLAMA_KV_CACHE_TYPE=q8_0
+    - OLLAMA_MAX_LOADED_MODELS=2
+  volumes:
+    - ollama_storage:/root/.ollama
+
+x-init-ollama: &init-ollama
+  image: ollama/ollama:0.15.6
+  container_name: ollama-pull-llama
+  environment:
+    - OLLAMA_PULL_MODELS=${OLLAMA_PULL_MODELS:-qwen2.5-coder:7b,deepseek-r1:7b,mirage335/NVIDIA-Nemotron-Nano-9B-v2-virtuoso:latest}
+  volumes:
+    - ollama_storage:/root/.ollama
+  entrypoint: /bin/sh
+  command:
+    - "-c"
+    - |
+      set -eu
+      for i in $(seq 1 90); do
+        OLLAMA_HOST=ollama:11434 ollama list >/dev/null 2>&1 && break
+        sleep 2
+      done
+      echo "$${OLLAMA_PULL_MODELS}" | tr ',' '\n' | while IFS= read -r raw_model; do
+        model_tag="$$(echo "$${raw_model}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$$//')"
+        [ -z "$${model_tag}" ] && continue
+        echo "Pulling Ollama model: $${model_tag}"
+        if ! OLLAMA_HOST=ollama:11434 ollama pull "$${model_tag}"; then
+          echo "Warning: could not pull model tag '$${model_tag}', skipping." >&2
+        fi
+      done
+
+x-python-runtime: &python-runtime
+  image: python:3.11-slim
+  restart: unless-stopped
+  working_dir: /workspace
+  volumes:
+    - ./:/workspace
+
+services:
+  flowise:
+    image: flowiseai/flowise:3.0.13
+    restart: unless-stopped
+    container_name: flowise
+    expose:
+      - 3001/tcp
+    environment:
+        - PORT=3001
+        - FLOWISE_USERNAME=${FLOWISE_USERNAME}
+        - FLOWISE_PASSWORD=${FLOWISE_PASSWORD}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+        - ./persistence/flowise:/root/.flowise
+    entrypoint: /bin/sh -c "sleep 3; flowise start"
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.7.2
+    restart: unless-stopped
+    container_name: open-webui
+    expose:
+      - 8080/tcp
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - open-webui:/app/backend/data
+
+  n8n:
+    <<: *service-n8n
+    container_name: n8n
+    restart: unless-stopped
+    expose:
+      - 5678/tcp
+    volumes:
+      - n8n_storage:/home/node/.n8n
+      - ./persistence/n8n/backup:/backup
+      - ./persistence/shared:/data/shared
+
+  qdrant:
+    image: qdrant/qdrant:v1.16.3
+    container_name: qdrant
+    restart: unless-stopped
+    expose:
+      - 6333/tcp
+      - 6334/tcp
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+  neo4j:
+    image: neo4j:2026.01.4
+    volumes:
+        - ./persistence/neo4j/logs:/logs
+        - ./persistence/neo4j/config:/config
+        - ./persistence/neo4j/data:/data
+        - ./persistence/neo4j/plugins:/plugins
+    expose:
+      - 7473/tcp
+      - 7474/tcp
+      - 7687/tcp
+    environment:
+        - NEO4J_AUTH=${NEO4J_AUTH:-"neo4j/your_password"}
+    restart: always
+
+  caddy:
+    container_name: caddy
+    image: docker.io/library/caddy:2.10.2-alpine
+    restart: unless-stopped
+    ports:
+      - ${CADDY_HTTP_PORT:-80}:80/tcp
+      - ${CADDY_HTTPS_PORT:-443}:443/tcp
+    expose:
+      - 2019/tcp
+      - 443/tcp
+      - 443/udp
+      - 80/tcp
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-addon:/etc/caddy/addons:ro
+      - caddy-data:/data:rw
+      - caddy-config:/config:rw
+    environment:
+      - N8N_HOSTNAME=${N8N_HOSTNAME:-":8001"}
+      - WEBUI_HOSTNAME=${WEBUI_HOSTNAME:-":8002"}
+      - FLOWISE_HOSTNAME=${FLOWISE_HOSTNAME:-":8003"}
+      - OLLAMA_HOSTNAME=${OLLAMA_HOSTNAME:-":8004"}
+      - SUPABASE_HOSTNAME=${SUPABASE_HOSTNAME:-":8005"}
+      - SEARXNG_HOSTNAME=${SEARXNG_HOSTNAME:-":8006"}
+      - LANGFUSE_HOSTNAME=${LANGFUSE_HOSTNAME:-":8007"}
+      - NEO4J_HOSTNAME=${NEO4J_HOSTNAME:-":8008"}
+      - LETSENCRYPT_EMAIL=${LETSENCRYPT_EMAIL:-internal}
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "1m"
+        max-file: "1"
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3.152.0
+    restart: always
+    depends_on: &langfuse-depends-on
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    expose:
+     - 3030/tcp
+    environment: &langfuse-worker-env
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/postgres
+      SALT: ${LANGFUSE_SALT}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      TELEMETRY_ENABLED: ${TELEMETRY_ENABLED:-true}
+      LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: ${LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES:-true}
+      CLICKHOUSE_MIGRATION_URL: ${CLICKHOUSE_MIGRATION_URL:-clickhouse://clickhouse:9000}
+      CLICKHOUSE_URL: ${CLICKHOUSE_URL:-http://clickhouse:8123}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_CLUSTER_ENABLED: ${CLICKHOUSE_CLUSTER_ENABLED:-false}
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: ${LANGFUSE_S3_EVENT_UPLOAD_BUCKET:-langfuse}
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: ${LANGFUSE_S3_EVENT_UPLOAD_REGION:-auto}
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID:-minio}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: ${LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT:-http://minio:9000}
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: ${LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE:-true}
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: ${LANGFUSE_S3_EVENT_UPLOAD_PREFIX:-events/}
+      LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: ${LANGFUSE_S3_MEDIA_UPLOAD_BUCKET:-langfuse}
+      LANGFUSE_S3_MEDIA_UPLOAD_REGION: ${LANGFUSE_S3_MEDIA_UPLOAD_REGION:-auto}
+      LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID:-minio}
+      LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT:-http://localhost:9090}
+      LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: ${LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE:-true}
+      LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: ${LANGFUSE_S3_MEDIA_UPLOAD_PREFIX:-media/}
+      LANGFUSE_S3_BATCH_EXPORT_ENABLED: ${LANGFUSE_S3_BATCH_EXPORT_ENABLED:-false}
+      LANGFUSE_S3_BATCH_EXPORT_BUCKET: ${LANGFUSE_S3_BATCH_EXPORT_BUCKET:-langfuse}
+      LANGFUSE_S3_BATCH_EXPORT_PREFIX: ${LANGFUSE_S3_BATCH_EXPORT_PREFIX:-exports/}
+      LANGFUSE_S3_BATCH_EXPORT_REGION: ${LANGFUSE_S3_BATCH_EXPORT_REGION:-auto}
+      LANGFUSE_S3_BATCH_EXPORT_ENDPOINT: ${LANGFUSE_S3_BATCH_EXPORT_ENDPOINT:-http://minio:9000}
+      LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT: ${LANGFUSE_S3_BATCH_EXPORT_EXTERNAL_ENDPOINT:-http://localhost:9090}
+      LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: ${LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID:-minio}
+      LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE: ${LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE:-true}
+      LANGFUSE_INGESTION_QUEUE_DELAY_MS: ${LANGFUSE_INGESTION_QUEUE_DELAY_MS:-}
+      LANGFUSE_INGESTION_CLICKHOUSE_WRITE_INTERVAL_MS: ${LANGFUSE_INGESTION_CLICKHOUSE_WRITE_INTERVAL_MS:-}
+      REDIS_HOST: ${REDIS_HOST:-redis}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_AUTH: ${REDIS_AUTH:-LOCALONLYREDIS}
+      REDIS_TLS_ENABLED: ${REDIS_TLS_ENABLED:-false}
+      REDIS_TLS_CA: ${REDIS_TLS_CA:-/certs/ca.crt}
+      REDIS_TLS_CERT: ${REDIS_TLS_CERT:-/certs/redis.crt}
+      REDIS_TLS_KEY: ${REDIS_TLS_KEY:-/certs/redis.key}
+
+  langfuse-web:
+    image: langfuse/langfuse:3.152.0
+    restart: always
+    depends_on: *langfuse-depends-on
+    expose:
+      - 3000/tcp
+    environment:
+      <<: *langfuse-worker-env
+      NEXTAUTH_URL: http://localhost:3002
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.12.5.44
+    restart: always
+    user: "101:101"
+    expose:
+      - 8123/tcp
+      - 9000/tcp
+      - 9009/tcp
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    volumes:
+      - langfuse_clickhouse_data:/var/lib/clickhouse
+      - langfuse_clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 1s
+
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    restart: always
+    entrypoint: sh
+    # create the 'langfuse' bucket before starting the service
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    expose:
+      - 9000/tcp
+      - 9001/tcp
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - langfuse_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 1s
+      timeout: 5s
+      retries: 5
+      start_period: 1s
+
+  postgres:
+    image: postgres:${POSTGRES_VERSION:-18}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    expose:
+      - 5432/tcp
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+    volumes:
+      - langfuse_postgres_data:/var/lib/postgresql
+
+  redis:
+    container_name: redis
+    image: docker.io/valkey/valkey:9.0.2-alpine
+    command: valkey-server --save 30 1 --loglevel warning
+    restart: unless-stopped
+    expose:
+      - 6379/tcp
+    volumes:
+      - valkey-data:/data
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETGID
+      - SETUID
+      - DAC_OVERRIDE
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "1m"
+        max-file: "1"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+
+  searxng:
+    container_name: searxng
+    image: docker.io/searxng/searxng:2026.2.11-970f2b843
+    restart: unless-stopped
+    expose:
+      - 8080/tcp
+    volumes:
+      - ./persistence/searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=https://${SEARXNG_HOSTNAME:-localhost}/
+      - UWSGI_WORKERS=${SEARXNG_UWSGI_WORKERS:-4}
+      - UWSGI_THREADS=${SEARXNG_UWSGI_THREADS:-4}
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "1m"
+        max-file: "1"
+
+  clarifier:
+    container_name: clarifier
+    <<: *python-runtime
+    working_dir: /workspace/services/clarifier
+    command:
+      - /bin/sh
+      - -lc
+      - pip install --no-cache-dir -r /workspace/services/requirements.txt && uvicorn app:app --host 0.0.0.0 --port 8101
+    expose:
+      - 8101/tcp
+
+  planner:
+    container_name: planner
+    <<: *python-runtime
+    working_dir: /workspace/services/planner
+    command:
+      - /bin/sh
+      - -lc
+      - pip install --no-cache-dir -r /workspace/services/requirements.txt && uvicorn app:app --host 0.0.0.0 --port 8102
+    expose:
+      - 8102/tcp
+
+  policy:
+    container_name: policy
+    <<: *python-runtime
+    working_dir: /workspace/services/policy
+    command:
+      - /bin/sh
+      - -lc
+      - pip install --no-cache-dir -r /workspace/services/requirements.txt && uvicorn app:app --host 0.0.0.0 --port 8103
+    expose:
+      - 8103/tcp
+
+  temporal:
+    container_name: temporal
+    image: temporalio/temporal:1.5.1
+    restart: unless-stopped
+    command:
+      - server
+      - start-dev
+      - --ip
+      - 0.0.0.0
+    expose:
+      - 7233/tcp
+      - 8233/tcp
+
+  opa:
+    container_name: opa
+    image: openpolicyagent/opa:1.13.1-static
+    restart: unless-stopped
+    command:
+      - run
+      - --server
+      - --addr=0.0.0.0:8181
+      - /policies
+    expose:
+      - 8181/tcp
+    volumes:
+      - ./config/opa/policies:/policies:ro
+
+  litellm:
+    container_name: litellm
+    image: ghcr.io/berriai/litellm:v1.81.3-stable
+    restart: unless-stopped
+    command:
+      - --config
+      - /app/config.yaml
+      - --port
+      - "4000"
+    environment:
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-local-master-key}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    expose:
+      - 4000/tcp
+    volumes:
+      - ./config/litellm/config.yaml:/app/config.yaml:ro
+
+  openhands:
+    profiles: ["fabric-openhands"]
+    container_name: openhands
+    image: ghcr.io/docker.all-hands.dev/all-hands-ai/openhands:0.56
+    restart: unless-stopped
+    environment:
+      - LOG_ALL_EVENTS=true
+      - LITELLM_BASE_URL=http://litellm:4000
+      - LITELLM_API_KEY=${LITELLM_MASTER_KEY:-local-master-key}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    expose:
+      - 3000/tcp
+
+  fabric-api:
+    container_name: fabric-api
+    <<: *python-runtime
+    command:
+      - /bin/sh
+      - -lc
+      - pip install --no-cache-dir -r /workspace/services/requirements.txt && uvicorn services.fabric.api:app --host 0.0.0.0 --port 8100
+    expose:
+      - 8100/tcp
+    environment:
+      - CLARIFIER_URL=http://clarifier:8101
+      - PLANNER_URL=http://planner:8102
+      - CLOUD_DAILY_BUDGET_USD=${CLOUD_DAILY_BUDGET_USD:-20}
+      - FABRIC_DB_PATH=/workspace/autonomous_projects/fabric.db
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_NAMESPACE=default
+      - TEMPORAL_TASK_QUEUE=fabric-task-queue
+      - OLLAMA_URL=http://ollama:11434
+      - OLLAMA_AUTO_PULL=${OLLAMA_AUTO_PULL:-true}
+      - OLLAMA_PULL_TIMEOUT_SECONDS=${OLLAMA_PULL_TIMEOUT_SECONDS:-1800}
+      - LOCAL_CHAT_MODEL=${LOCAL_CHAT_MODEL:-qwen2.5:7b-instruct-q4_K_M}
+      - LOCAL_REASONING_MODEL=${LOCAL_REASONING_MODEL:-qwen2.5:7b-instruct-q4_K_M}
+      - LOCAL_EMBED_MODEL=${LOCAL_EMBED_MODEL:-nomic-embed-text}
+      - CLOUD_CHAT_MODEL=${CLOUD_CHAT_MODEL:-gpt-4.1-mini}
+    depends_on:
+      - clarifier
+      - planner
+      - temporal
+
+  fabric-worker:
+    container_name: fabric-worker
+    <<: *python-runtime
+    command:
+      - /bin/sh
+      - -lc
+      - pip install --no-cache-dir -r /workspace/services/requirements.txt && python -m services.fabric.worker
+    environment:
+      - OPA_URL=http://opa:8181
+      - OPENHANDS_URL=http://openhands:3000
+      - FABRIC_OUTPUT_DIR=/workspace/autonomous_projects
+      - FABRIC_DB_PATH=/workspace/autonomous_projects/fabric.db
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_NAMESPACE=default
+      - TEMPORAL_TASK_QUEUE=fabric-task-queue
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+      - GITHUB_OWNER=${GITHUB_OWNER:-}
+      - GITLAB_TOKEN=${GITLAB_TOKEN:-}
+      - GITLAB_NAMESPACE=${GITLAB_NAMESPACE:-}
+      - GIT_DEFAULT_PROVIDER=${GIT_DEFAULT_PROVIDER:-github}
+      - GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-Autonomous Fabric}
+      - GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-fabric@local}
+      - GIT_COMMIT_MESSAGE=${GIT_COMMIT_MESSAGE:-chore-autonomous-fabric-update}
+    depends_on:
+      - temporal
+      - opa
+      - fabric-api
+
+  orchestrator:
+    profiles: ["legacy-fabric"]
+    container_name: orchestrator
+    <<: *python-runtime
+    working_dir: /workspace/services/orchestrator
+    command:
+      - /bin/sh
+      - -lc
+      - pip install --no-cache-dir -r /workspace/services/requirements.txt && uvicorn app:app --host 0.0.0.0 --port 8100
+    expose:
+      - 8100/tcp
+
+  orchestrator-worker:
+    profiles: ["legacy-fabric"]
+    container_name: orchestrator-worker
+    <<: *python-runtime
+    working_dir: /workspace/services/orchestrator
+    command:
+      - /bin/sh
+      - -lc
+      - pip install --no-cache-dir -r /workspace/services/requirements.txt && python worker.py
+
+  ollama-cpu:
+    profiles: ["cpu"]
+    <<: *service-ollama
+
+  ollama-gpu:
+    profiles: ["gpu-nvidia"]
+    <<: *service-ollama
+    devices:
+      - nvidia.com/gpu=all
+
+  ollama-gpu-amd:
+    profiles: ["gpu-amd"]
+    <<: *service-ollama
+    image: ollama/ollama:0.15.6-rocm
+    devices:
+      - "/dev/kfd"
+      - "/dev/dri"
+
+  ollama-pull-llama-cpu:
+    profiles: ["cpu"]
+    <<: *init-ollama
+    depends_on:
+      - ollama-cpu
+
+  ollama-pull-llama-gpu:
+    profiles: ["gpu-nvidia"]
+    <<: *init-ollama
+    depends_on:
+      - ollama-gpu
+
+  ollama-pull-llama-gpu-amd:
+    profiles: [gpu-amd]
+    <<: *init-ollama
+    image: ollama/ollama:0.15.6-rocm
+    depends_on:
+     - ollama-gpu-amd

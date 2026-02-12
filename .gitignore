@@ -1,0 +1,16 @@
+.env
+volumes/
+.env.test
+persistence/
+localai-no-include-*.yml
+**/__pycache__/
+.pytest_cache/
+.benchmarks/
+supabase/
+neo4j/
+n8n/
+shared/
+searxng/settings.yml
+autonomous_projects/*
+!autonomous_projects/.gitkeep
+artifacts/
